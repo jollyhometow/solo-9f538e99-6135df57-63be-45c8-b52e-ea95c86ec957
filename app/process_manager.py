@@ -30,6 +30,23 @@ Rules encoded here:
   swap claiming the same old version while the first is still in progress is
   rejected before any process is started.  The API runs as a single process
   (enforced by a data-directory lock), so this one writer owns the budget.
+
+Device bindings
+---------------
+
+A production-line device that has not been recalibrated for a new model may
+be **bound** to the version that is active *at bind time* (and only to that
+version -- binding to anything else is rejected).  ``accept_work`` with a
+``device_id`` then pins the request to the bound version instead of the
+globally active one, inside the same locked critical section, so binding,
+admission and swap commits can interleave freely without ever routing a
+request to the wrong version.
+
+A retired version with bound devices keeps its process and its slot: the
+drain gate (``try_begin_drain``) only opens when the in-flight count is zero
+*and* no device is bound any more.  If a bound worker dies unexpectedly the
+binding is kept and the device gets an explicit "bound worker unavailable"
+error -- it is never silently rerouted to the current version.
 """
 
 from __future__ import annotations
@@ -71,6 +88,23 @@ class NoActiveModel(RuntimeError):
     """Inference was requested before any model became active."""
 
 
+class BoundWorkerUnavailable(RuntimeError):
+    """A device-bound version cannot serve: its worker exited or was drained.
+
+    The device is *not* silently rerouted to the currently active version;
+    it must be re-bound (or unbound) explicitly.
+    """
+
+    def __init__(self, device_id: str, version: str, reason: str) -> None:
+        super().__init__(
+            f"device {device_id!r} is bound to version {version!r}, "
+            f"which cannot serve: {reason}"
+        )
+        self.device_id = device_id
+        self.version = version
+        self.reason = reason
+
+
 class FeatureMismatch(ValueError):
     """The feature vector width does not match the active model."""
 
@@ -78,6 +112,32 @@ class FeatureMismatch(ValueError):
         super().__init__(message)
         self.version = version
         self.expected = expected
+
+
+def _slot_hold_reasons(slot: Dict[str, Any], bound_devices: List[str]) -> List[str]:
+    """Explain, in operator terms, why an occupied slot cannot be reused."""
+    state = slot["process_state"]
+    if state == STATE_IDLE:
+        return []
+    if state == STATE_LOADING:
+        return ["candidate loading"]
+    if state == STATE_ACTIVE:
+        reasons = ["serves the active version"]
+        if bound_devices:
+            reasons.append("bound device(s): " + ", ".join(bound_devices))
+        return reasons
+    if state == STATE_DRAINING:
+        reasons = []
+        if slot["in_flight"]:
+            reasons.append(
+                f"{slot['in_flight']} accepted inference(s) still running in the process"
+            )
+        if bound_devices:
+            reasons.append("bound device(s): " + ", ".join(bound_devices))
+        if not reasons:
+            reasons.append("drain in progress")
+        return reasons
+    return ["occupied"]
 
 
 class Registry:
@@ -89,6 +149,7 @@ class Registry:
         self._versions = manager.dict()
         self._slots = manager.dict()
         self._claims = manager.dict()
+        self._bindings = manager.dict()  # device_id -> {device_id, version, bound_at}
         self._state = manager.dict({"active_version": None})
         now = time.time()
         for i in range(SLOT_COUNT):
@@ -113,15 +174,27 @@ class Registry:
         with self._lock:
             versions = {k: dict(v) for k, v in self._versions.items()}
             slots = {k: dict(v) for k, v in self._slots.items()}
+            bindings = [dict(b) for b in self._bindings.values()]
+            slot_list = [slots[k] for k in sorted(slots)]
+            for slot in slot_list:
+                bound = sorted(
+                    b["device_id"]
+                    for b in bindings
+                    if slot["version"] is not None
+                    and b["version"] == slot["version"]
+                )
+                slot["bound_devices"] = bound
+                slot["hold_reasons"] = _slot_hold_reasons(slot, bound)
             return {
                 "active_version": self._state["active_version"],
                 "capacity": SLOT_COUNT,
                 "slots_in_use": sum(
                     1 for s in slots.values() if s["process_state"] != STATE_IDLE
                 ),
-                "slots": [slots[k] for k in sorted(slots)],
+                "slots": slot_list,
                 "versions": versions,
                 "claims": dict(self._claims),
+                "bindings": bindings,
             }
 
     def active_version(self) -> Optional[str]:
@@ -147,6 +220,87 @@ class Registry:
         with self._lock:
             return any(
                 s["process_state"] == STATE_IDLE for s in self._slots.values()
+            )
+
+    # ------------------------------------------------------------------
+    # Device bindings
+    # ------------------------------------------------------------------
+    def bind_device(self, device_id: str, version: Optional[str] = None) -> Dict[str, Any]:
+        """Bind a device to the version in service *right now*.
+
+        ``version``, when supplied, must equal the currently active version;
+        anything else is rejected so a binding can never point at a retired
+        or not-yet-active model.  Re-binding an already bound device moves it
+        to the current version (that is how a recalibrated device catches
+        up).  Returns the new binding plus the previous one, if any.
+        """
+        with self._lock:
+            active = self._state["active_version"]
+            if active is None:
+                raise NoActiveModel(
+                    "no model is active; a device can only bind the version in service"
+                )
+            if version is not None and version != active:
+                raise SwapConflict(
+                    f"devices can only bind the version in service ({active!r}); "
+                    f"{version!r} is not active"
+                )
+            previous = self._bindings.get(device_id)
+            record = {
+                "device_id": device_id,
+                "version": active,
+                "bound_at": time.time(),
+            }
+            self._bindings[device_id] = record
+            return {
+                "binding": dict(record),
+                "previous": dict(previous) if previous is not None else None,
+            }
+
+    def unbind_device(self, device_id: str) -> Optional[Dict[str, Any]]:
+        """Remove a device's binding; returns the removed binding or None."""
+        with self._lock:
+            previous = self._bindings.get(device_id)
+            if previous is None:
+                return None
+            del self._bindings[device_id]
+            return dict(previous)
+
+    def binding_for_device(self, device_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            binding = self._bindings.get(device_id)
+            return dict(binding) if binding is not None else None
+
+    def bindings_snapshot(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [dict(b) for b in self._bindings.values()]
+
+    def restore_bindings(self, bindings: Dict[str, Any]) -> int:
+        """Load persisted bindings at startup (best effort).
+
+        Workers do not survive a restart, so restored bindings typically point
+        at versions that cannot serve; bound devices then get an explicit
+        "bound worker unavailable" error instead of a silent reroute.
+        """
+        restored = 0
+        with self._lock:
+            for device_id, record in bindings.items():
+                if not isinstance(record, dict) or not record.get("version"):
+                    continue
+                self._bindings[device_id] = {
+                    "device_id": device_id,
+                    "version": str(record["version"]),
+                    "bound_at": float(record.get("bound_at") or time.time()),
+                }
+                restored += 1
+        return restored
+
+    def version_bound_devices(self, version: str) -> List[str]:
+        with self._lock:
+            return sorted(
+                b["device_id"]
+                for b in self._bindings.values()
+                if b["version"] == version
             )
 
     # ------------------------------------------------------------------
@@ -213,9 +367,21 @@ class Registry:
                 if s["process_state"] == STATE_IDLE
             )
             if not free:
+                details = []
+                for sid in sorted(self._slots):
+                    slot = self._slots[sid]
+                    bound = sorted(
+                        b["device_id"]
+                        for b in self._bindings.values()
+                        if slot["version"] is not None
+                        and b["version"] == slot["version"]
+                    )
+                    reasons = "; ".join(_slot_hold_reasons(slot, bound)) or "occupied"
+                    details.append(f"{sid}={slot['version']} ({reasons})")
                 raise NoCapacity(
-                    "both model process slots are occupied (loading/active/"
-                    "draining); wait for the draining version to finish"
+                    "both model process slots are occupied ("
+                    + ", ".join(details)
+                    + "); wait for the draining version to finish or unbind its devices"
                 )
             slot_id = free[0]
             now = time.time()
@@ -245,6 +411,7 @@ class Registry:
                 "error": None,
                 "attempt": attempt,
                 "previous_error": previous_error,
+                "accept_closed": False,
             }
             return slot_id
 
@@ -358,31 +525,35 @@ class Registry:
             self._state["active_version"] = version
             del self._claims[key]
 
-    def accept_work(self, n_features: Optional[int] = None) -> Tuple[str, str]:
-        """Pin an inference to the active version and count it in-flight.
+    def accept_work(
+        self, n_features: Optional[int] = None, device_id: Optional[str] = None
+    ) -> Tuple[str, str]:
+        """Pin an inference to its version and count it in-flight.
 
-        With ``n_features`` the request is validated against the active
-        version's input width inside the same critical section, so a rejected
-        request never touches the in-flight counter.
+        Without ``device_id`` (or for an unbound device) the request is pinned
+        to the currently active version.  A *bound* device is pinned to its
+        bound version instead -- active or retired-but-still-draining -- and
+        if that version can no longer serve, ``BoundWorkerUnavailable`` is
+        raised rather than silently rerouting to the current version.
+
+        The version choice, the feature-width validation against *that*
+        version, and the in-flight increment all happen in this one critical
+        section, so binding, admission and swap commits can interleave without
+        ever routing a request to the wrong version.
         """
         with self._lock:
+            binding = (
+                self._bindings.get(device_id) if device_id is not None else None
+            )
+            if binding is not None:
+                return self._accept_bound(binding, n_features)
             version = self._state["active_version"]
             if version is None:
                 raise NoActiveModel("no model is active")
             info = self._versions.get(version)
             if info is None or info["state"] != VERSION_ACTIVE:
                 raise NoActiveModel(f"version {version!r} is not active")
-            if (
-                n_features is not None
-                and info.get("n_features") is not None
-                and int(info["n_features"]) != n_features
-            ):
-                raise FeatureMismatch(
-                    f"version {version!r} expects {info['n_features']} features, "
-                    f"got {n_features}",
-                    version=version,
-                    expected=int(info["n_features"]),
-                )
+            self._check_features(info, n_features)
             slot = self._slots.get(info["slot_id"])
             if (
                 slot is None
@@ -395,6 +566,66 @@ class Registry:
             slot["accepted"] += 1
             self._slots[info["slot_id"]] = slot
             return version, info["slot_id"]
+
+    def _accept_bound(
+        self, binding: Dict[str, Any], n_features: Optional[int]
+    ) -> Tuple[str, str]:
+        """Admission for a bound device; called with the registry lock held."""
+        device_id = binding["device_id"]
+        version = binding["version"]
+        info = self._versions.get(version)
+        if info is None:
+            raise BoundWorkerUnavailable(
+                device_id, version, "bound version is not registered on this service"
+            )
+        if info["state"] == VERSION_FAILED:
+            raise BoundWorkerUnavailable(
+                device_id,
+                version,
+                f"bound version failed ({info.get('error') or 'unknown error'})",
+            )
+        if info["state"] == VERSION_RETIRED:
+            # A retired version may keep serving its bound devices from the
+            # draining process -- but only until the drain gate closes it.
+            if info.get("accept_closed") or info["process_state"] != STATE_DRAINING:
+                raise BoundWorkerUnavailable(
+                    device_id,
+                    version,
+                    "bound version was retired and its worker process has exited",
+                )
+        elif info["state"] != VERSION_ACTIVE:
+            raise BoundWorkerUnavailable(
+                device_id, version, f"bound version is {info['state']}"
+            )
+        self._check_features(info, n_features)
+        slot = self._slots.get(info["slot_id"])
+        if (
+            slot is None
+            or slot["version"] != version
+            or slot["process_state"] not in (STATE_ACTIVE, STATE_DRAINING)
+        ):
+            raise BoundWorkerUnavailable(
+                device_id, version, "bound version's process slot is gone"
+            )
+        slot = dict(slot)
+        slot["in_flight"] += 1
+        slot["accepted"] += 1
+        self._slots[info["slot_id"]] = slot
+        return version, info["slot_id"]
+
+    @staticmethod
+    def _check_features(info: Dict[str, Any], n_features: Optional[int]) -> None:
+        if (
+            n_features is not None
+            and info.get("n_features") is not None
+            and int(info["n_features"]) != n_features
+        ):
+            raise FeatureMismatch(
+                f"version {info['version']!r} expects {info['n_features']} features, "
+                f"got {n_features}",
+                version=info["version"],
+                expected=int(info["n_features"]),
+            )
 
     def complete_work(self, version: str) -> None:
         with self._lock:
@@ -438,6 +669,71 @@ class Registry:
                 info = dict(info)
                 info["process_state"] = STATE_IDLE
                 self._versions[version] = info
+            return True
+
+    def try_begin_drain(self, version: str) -> bool:
+        """Atomically open the drain gate for a retired version.
+
+        Returns True only when the version is retired, its slot is draining,
+        no accepted inference is still running inside it, *and* no device is
+        bound to it any more.  On success the version's ``accept_closed``
+        flag is set in the same critical section, so no new bound request can
+        be admitted while the API stops the process (bindings can never be
+        (re)created on a retired version, so the gate cannot be re-opened).
+        """
+        with self._lock:
+            info = self._versions.get(version)
+            if info is None or info["state"] != VERSION_RETIRED:
+                return False
+            if info.get("accept_closed"):
+                return False
+            slot = self._slots.get(info["slot_id"])
+            if (
+                slot is None
+                or slot["version"] != version
+                or slot["process_state"] != STATE_DRAINING
+                or slot["in_flight"] != 0
+            ):
+                return False
+            if any(b["version"] == version for b in self._bindings.values()):
+                return False
+            info = dict(info)
+            info["accept_closed"] = True
+            self._versions[version] = info
+            return True
+
+    def fail_retired(self, version: str, error: str) -> bool:
+        """A retired (draining) worker died unexpectedly.
+
+        Settles its in-flight count, frees the slot and marks the version
+        failed.  Device bindings are deliberately kept: bound devices get an
+        explicit "bound worker unavailable" error instead of a silent reroute
+        to the current version.
+        """
+        with self._lock:
+            info = self._versions.get(version)
+            if info is None or info["state"] != VERSION_RETIRED:
+                return False
+            info = dict(info)
+            slot = self._slots.get(info["slot_id"])
+            if slot is not None and slot["version"] == version:
+                slot = dict(slot)
+                slot["completed"] += slot["in_flight"]
+                slot.update(
+                    version=None,
+                    process_state=STATE_IDLE,
+                    pid=None,
+                    in_flight=0,
+                    idle_since=time.time(),
+                )
+                self._slots[info["slot_id"]] = slot
+            info.update(
+                state=VERSION_FAILED,
+                process_state=STATE_IDLE,
+                error=error,
+                accept_closed=True,
+            )
+            self._versions[version] = info
             return True
 
     def fail_active(self, version: str, error: str) -> bool:

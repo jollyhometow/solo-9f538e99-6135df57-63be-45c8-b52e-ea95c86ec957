@@ -5,12 +5,15 @@ Usage::
 
     python examples/demo.py [BASE_URL]
 
-Covers the three scenarios reviewers care about:
+Covers the scenarios reviewers care about:
 
 1. normal inference, then a successful hot swap;
 2. a failed candidate load (old version keeps serving);
 3. slow inference with a client timeout, followed by a swap and a third
-   upload that is refused until the slow work finishes and the slot is freed.
+   upload that is refused until the slow work finishes and the slot is freed;
+4. device bindings: an uncalibrated device keeps its bound old version after
+   a global swap, gets an explicit 503 if that worker dies, and only moves to
+   the current version when explicitly unbound/re-bound.
 """
 
 from __future__ import annotations
@@ -101,6 +104,29 @@ def main() -> int:
             break
         time.sleep(0.5)
     show("upload v4 now", client.post("/admin/models", json=artifact("v4", W2)))
+    slots()
+
+    print("\n== 6. device binding: an uncalibrated device keeps the old version ==")
+    show("bind press-07 to current version", client.put("/admin/devices/press-07/binding", json={}))
+    show("upload v5 (global swap)", client.post("/admin/models", json=artifact("v5", W1)))
+    show(
+        "infer as press-07 -> still v4",
+        client.post("/infer", json={"features": FEATURES, "device_id": "press-07"}),
+    )
+    show("infer anonymous -> v5", client.post("/infer", json={"features": FEATURES}))
+    st = slots()
+    for s in st["slots"]:
+        if s["bound_devices"]:
+            print(f"  slot {s['slot_id']} held by: {s['hold_reasons']}")
+    show("bindings", client.get("/admin/bindings"))
+
+    print("\n== 7. unbind: the device moves to the current version ==")
+    show("unbind press-07", client.delete("/admin/devices/press-07/binding"))
+    show(
+        "infer as press-07 -> now v5",
+        client.post("/infer", json={"features": FEATURES, "device_id": "press-07"}),
+    )
+    time.sleep(0.5)  # let the released v4 drain
     slots()
     return 0
 

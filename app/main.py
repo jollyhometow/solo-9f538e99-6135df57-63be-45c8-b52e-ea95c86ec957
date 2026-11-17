@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import multiprocessing
 import os
@@ -35,12 +36,14 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.models import ModelValidationError, load_model, save_artifact, validate_artifact
 from app.process_manager import (
+    STATE_ACTIVE,
     STATE_DRAINING,
     STATE_IDLE,
     VERSION_ACTIVE,
     VERSION_FAILED,
     VERSION_LOADING,
     VERSION_RETIRED,
+    BoundWorkerUnavailable,
     FeatureMismatch,
     NoActiveModel,
     NoCapacity,
@@ -56,10 +59,12 @@ logging.basicConfig(
 )
 
 VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+DEVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 MODEL_DIR = DATA_DIR / "models"
 STAGING_DIR = DATA_DIR / "staging"
 WORK_DIR = DATA_DIR / "workers"
+BINDINGS_FILE = DATA_DIR / "bindings.json"
 DEFAULT_TIMEOUT_MS = int(os.environ.get("DEFAULT_INFER_TIMEOUT_MS", "5000"))
 MAX_TIMEOUT_MS = 600_000
 # How long an upload may wait for a draining slot to be released before 429.
@@ -75,6 +80,15 @@ SHUTDOWN_GRACE_SECONDS = float(os.environ.get("SHUTDOWN_GRACE_SECONDS", "20"))
 
 class InferRequest(BaseModel):
     features: List[float] = Field(..., description="Feature vector for the classifier")
+    device_id: Optional[str] = Field(
+        None,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$",
+        description=(
+            "Optional production-line device id. A bound device is pinned to its "
+            "bound version (old versions keep serving their bound devices after a "
+            "global swap); an unbound device uses the currently active version."
+        ),
+    )
     timeout_ms: Optional[int] = Field(
         None,
         ge=1,
@@ -118,6 +132,11 @@ class InferResponse(BaseModel):
     score: float
     inference_id: str
     elapsed_ms: float
+    device_id: Optional[str] = None
+    routing: str = Field(
+        "active",
+        description="'bound' if the request was pinned by a device binding, else 'active'",
+    )
 
 
 class TimeoutResponse(BaseModel):
@@ -162,6 +181,43 @@ class SlotView(BaseModel):
     accepted: int
     completed: int
     alive: Optional[bool]
+    bound_devices: List[str] = Field(
+        default_factory=list,
+        description="Devices currently bound to the version in this slot",
+    )
+    hold_reasons: List[str] = Field(
+        default_factory=list,
+        description="Why this slot cannot be reused right now",
+    )
+
+
+class BindingView(BaseModel):
+    device_id: str
+    version: str
+    bound_at: float
+    version_state: Optional[str] = None
+    process_state: Optional[str] = None
+    worker_alive: Optional[bool] = None
+    serving: bool = Field(
+        ...,
+        description="True if requests from this device are served by the bound version now",
+    )
+
+
+class BindRequest(BaseModel):
+    version: Optional[str] = Field(
+        None,
+        description=(
+            "Must equal the version currently in service; omit to bind to whatever "
+            "is active right now. Binding to any other version is rejected with 409."
+        ),
+    )
+
+
+class BindResult(BindingView):
+    previous_version: Optional[str] = Field(
+        None, description="Version this device was bound to before, if any"
+    )
 
 
 class StatusView(BaseModel):
@@ -174,6 +230,9 @@ class StatusView(BaseModel):
     capacity: int
     slots: List[SlotView]
     versions: List[Dict[str, Any]]
+    bindings: List[BindingView] = Field(
+        default_factory=list, description="All device-to-version bindings"
+    )
 
 
 class SwapResult(BaseModel):
@@ -225,6 +284,7 @@ class InferenceService:
             ) from exc
         self.manager = _new_manager()
         self.registry = Registry(self.manager)
+        self._load_persisted_bindings()
         self.client = httpx.AsyncClient(
             timeout=httpx.Timeout(connect=5.0, read=None, write=None, pool=None),
             limits=httpx.Limits(max_connections=512, max_keepalive_connections=128),
@@ -286,6 +346,86 @@ class InferenceService:
     @staticmethod
     def _artifact_path(version: str) -> Path:
         return MODEL_DIR / f"{version}.json"
+
+    def _persist_bindings(self) -> None:
+        """Best-effort durable copy of the device bindings.
+
+        Workers do not survive a restart, so restored bindings point at
+        versions that cannot serve; bound devices then get an explicit 503
+        rather than a silent reroute to the current version.
+        """
+        try:
+            payload = {
+                "bindings": {
+                    b["device_id"]: {"version": b["version"], "bound_at": b["bound_at"]}
+                    for b in self.registry.bindings_snapshot()
+                }
+            }
+            tmp = BINDINGS_FILE.with_suffix(f".tmp.{os.getpid()}")
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            os.replace(tmp, BINDINGS_FILE)
+        except Exception:
+            logger.exception("failed to persist device bindings")
+
+    def _load_persisted_bindings(self) -> None:
+        try:
+            with open(BINDINGS_FILE, "r", encoding="utf-8") as fh:
+                payload = json.load(fh)
+        except FileNotFoundError:
+            return
+        except (json.JSONDecodeError, OSError) as exc:
+            logger.warning("ignoring unreadable bindings file %s: %s", BINDINGS_FILE, exc)
+            return
+        bindings = payload.get("bindings") if isinstance(payload, dict) else None
+        if isinstance(bindings, dict):
+            restored = self.registry.restore_bindings(bindings)
+            if restored:
+                logger.info("restored %d device binding(s) from disk", restored)
+
+    def bind_device(self, device_id: str, version: Optional[str]) -> BindResult:
+        result = self.registry.bind_device(device_id, version)
+        self._persist_bindings()
+        view = self._binding_view(result["binding"])
+        view["previous_version"] = (
+            result["previous"]["version"] if result["previous"] else None
+        )
+        return BindResult(**view)
+
+    def unbind_device(self, device_id: str) -> Optional[Dict[str, Any]]:
+        removed = self.registry.unbind_device(device_id)
+        if removed is not None:
+            self._persist_bindings()
+        return removed
+
+    def _binding_view(self, binding: Dict[str, Any]) -> Dict[str, Any]:
+        info = self.registry.version_info(binding["version"])
+        handle = self.handles.get(binding["version"])
+        alive = handle.alive() if handle is not None else None
+        serving = bool(
+            info is not None
+            and info["state"] in (VERSION_ACTIVE, VERSION_RETIRED)
+            and not info.get("accept_closed")
+            and info["process_state"] in (STATE_ACTIVE, STATE_DRAINING)
+            and alive
+        )
+        return {
+            "device_id": binding["device_id"],
+            "version": binding["version"],
+            "bound_at": float(binding["bound_at"]),
+            "version_state": info["state"] if info else None,
+            "process_state": info["process_state"] if info else None,
+            "worker_alive": alive,
+            "serving": serving,
+        }
+
+    def binding_views(self) -> List[Dict[str, Any]]:
+        return [
+            self._binding_view(b)
+            for b in sorted(
+                self.registry.bindings_snapshot(), key=lambda b: b["device_id"]
+            )
+        ]
 
     def _persist_artifact(self, version: str, source_path: str) -> None:
         """Copy the promoted artifact into the durable per-version location."""
@@ -577,8 +717,10 @@ class InferenceService:
             if version in self._draining:
                 continue
             # The drain gate: only stop the process once no accepted request
-            # is still running inside it.
-            if self.registry.version_in_flight(version) > 0:
+            # is still running inside it AND no device is bound to it any
+            # more.  The check and the close-for-admission flag are one
+            # atomic registry operation.
+            if not self.registry.try_begin_drain(version):
                 continue
             self._draining.add(version)
             try:
@@ -603,17 +745,52 @@ class InferenceService:
             self.registry.settle_dead_worker(version)
             if self.registry.fail_active(version, "worker process exited unexpectedly"):
                 logger.error("active model %s died; service has no active model", version)
-        elif info["state"] in (VERSION_RETIRED, VERSION_FAILED):
+        elif info["state"] == VERSION_RETIRED:
+            # A bound old version dying is *not* a silent fallback: bindings
+            # are kept and bound devices get an explicit 503 until re-bound.
+            if self.registry.fail_retired(version, "worker process exited unexpectedly"):
+                logger.error(
+                    "retired model %s died while draining; its bound devices will "
+                    "get 503 until they are re-bound",
+                    version,
+                )
+        elif info["state"] == VERSION_FAILED:
             self.registry.settle_dead_worker(version)
             with contextlib.suppress(Exception):
                 self.registry.release_slot(info["slot_id"], version, process_exited=True)
 
     # -- inference -------------------------------------------------------
     async def infer(
-        self, features: List[float], timeout_ms: int, slow_ms: int = 0
+        self,
+        features: List[float],
+        timeout_ms: int,
+        slow_ms: int = 0,
+        device_id: Optional[str] = None,
     ) -> InferResponse:
+        # Read the binding up-front only to label the routing for error
+        # mapping; the authoritative pin happens inside accept_work's lock.
+        bound_version = None
+        if device_id is not None:
+            binding = self.registry.binding_for_device(device_id)
+            bound_version = binding["version"] if binding else None
         try:
-            version, _slot_id = self.registry.accept_work(len(features))
+            version, _slot_id = self.registry.accept_work(
+                len(features), device_id=device_id
+            )
+        except BoundWorkerUnavailable as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "error": "bound_worker_unavailable",
+                    "device_id": exc.device_id,
+                    "bound_version": exc.version,
+                    "message": str(exc),
+                    "hint": (
+                        "the device stays pinned to its bound version; re-bind it "
+                        "to the active version or unbind it explicitly"
+                    ),
+                },
+            ) from exc
         except FeatureMismatch as exc:
             raise HTTPException(
                 status_code=422,
@@ -621,6 +798,7 @@ class InferenceService:
                     "error": "feature_dimension_mismatch",
                     "message": str(exc),
                     "version": exc.version,
+                    "device_id": device_id,
                     "expected_features": exc.expected,
                     "received_features": len(features),
                 },
@@ -631,9 +809,24 @@ class InferenceService:
                 detail={"error": "no_active_model", "message": str(exc)},
             ) from exc
 
+        routed_via = (
+            "bound"
+            if bound_version is not None and bound_version == version
+            else "active"
+        )
         handle = self.handles.get(version)
-        if handle is None:  # pragma: no cover - registry/handle invariant
+        if handle is None or not handle.alive():
             self.registry.complete_work(version)
+            if routed_via == "bound":
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "error": "bound_worker_unavailable",
+                        "device_id": device_id,
+                        "bound_version": version,
+                        "message": f"worker for bound version {version!r} is gone",
+                    },
+                )
             raise HTTPException(
                 status_code=503,
                 detail={"error": "worker_missing", "message": f"worker for {version} is gone"},
@@ -677,6 +870,16 @@ class InferenceService:
                 },
             )
         except httpx.HTTPError as exc:
+            if routed_via == "bound":
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "error": "bound_worker_unavailable",
+                        "device_id": device_id,
+                        "bound_version": version,
+                        "message": f"bound worker unreachable: {exc}",
+                    },
+                ) from exc
             raise HTTPException(
                 status_code=502,
                 detail={
@@ -698,6 +901,8 @@ class InferenceService:
             score=float(result["score"]),
             inference_id=inference_id,
             elapsed_ms=round(elapsed, 3),
+            device_id=device_id,
+            routing=routed_via,
         )
 
     async def _proxy_inference(
@@ -740,6 +945,8 @@ class InferenceService:
                     accepted=int(slot["accepted"]),
                     completed=int(slot["completed"]),
                     alive=alive,
+                    bound_devices=list(slot.get("bound_devices") or []),
+                    hold_reasons=list(slot.get("hold_reasons") or []),
                 )
             )
         return StatusView(
@@ -754,6 +961,7 @@ class InferenceService:
             versions=sorted(
                 snapshot["versions"].values(), key=lambda v: v.get("created_at", 0)
             ),
+            bindings=[BindingView(**b) for b in self.binding_views()],
         )
 
 
@@ -790,7 +998,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Edge QC Classifier Inference Service",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "Linear classifier inference with live model replacement on an edge QC "
         "machine that can host at most **two model processes**.\n\n"
@@ -802,8 +1010,18 @@ app = FastAPI(
         "are pinned to the version active when accepted. `timeout_ms` (or "
         "`timeout_seconds`) bounds the *client wait only*: on expiry you get 504 "
         "while the worker keeps working and keeps its slot.\n"
-        "* `GET /admin/status` shows the active version, in-flight counts and each "
-        "process slot's state (`loading` / `active` / `draining` / `idle`).\n\n"
+        "* **Device bindings** (`PUT /admin/devices/{device_id}/binding`): a "
+        "device that has not been recalibrated yet is pinned to the version in "
+        "service at bind time. After a global swap, `POST /infer` with that "
+        "`device_id` is still served by the bound old version; unbound devices "
+        "use the current version. The old version's process only exits once no "
+        "device is bound *and* every accepted computation has finished. If a "
+        "bound worker dies, the device gets an explicit `503` — never a silent "
+        "reroute. `DELETE .../binding` or a re-bind moves the device to the "
+        "current version.\n"
+        "* `GET /admin/status` shows the active version, in-flight counts, each "
+        "process slot's state (`loading` / `active` / `draining` / `idle`), the "
+        "reasons a slot is still occupied, and all device bindings.\n\n"
         "**Demos**\n"
         "- Slow inference: `POST /infer` with `slow_ms: 3000`, `timeout_ms: 200`, "
         "then watch `/admin/status` and try uploading another version: while the "
@@ -811,7 +1029,10 @@ app = FastAPI(
         "- Load failure: upload with `simulate_load_failure: true` (or malformed "
         "weights). You get 502 and the old version remains active.\n"
         "- Capacity: trigger a slow in-flight request, swap once, then try a third "
-        "upload -> 429 until the slow work finishes and the slot is released."
+        "upload -> 429 until the slow work finishes and the slot is released.\n"
+        "- Device binding: bind `press-07`, upload a new version, then `POST "
+        "/infer` with `device_id: \"press-07\"` (old version) and without (new "
+        "version). `GET /admin/bindings` and `/admin/status` show the pin."
     ),
     lifespan=lifespan,
 )
@@ -844,7 +1065,108 @@ async def infer(req: InferRequest) -> InferResponse:
         timeout_ms = max(1, int(round(req.timeout_seconds * 1000)))
     else:
         timeout_ms = DEFAULT_TIMEOUT_MS
-    return await service.infer(req.features, timeout_ms, req.slow_ms)
+    return await service.infer(req.features, timeout_ms, req.slow_ms, req.device_id)
+
+
+def _validate_device_id(device_id: str) -> str:
+    if not DEVICE_RE.match(device_id):
+        raise HTTPException(
+            status_code=422,
+            detail="device_id must match ^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$",
+        )
+    return device_id
+
+
+@app.put(
+    "/admin/devices/{device_id}/binding",
+    response_model=BindResult,
+    responses={
+        409: {"description": "Requested version is not the one in service"},
+        503: {"description": "No active model to bind to"},
+    },
+    tags=["bindings"],
+    summary="Bind a device to the version currently in service",
+)
+def bind_device(device_id: str, payload: BindRequest) -> BindResult:
+    """Pin a device to the version in service *right now*.
+
+    After a global model swap the device keeps being served by this bound
+    (old) version until it is explicitly re-bound or unbound.  Re-binding an
+    already bound device moves it to the current version.
+    """
+    _validate_device_id(device_id)
+    try:
+        return service.bind_device(device_id, payload.version)
+    except NoActiveModel as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "no_active_model", "message": str(exc)},
+        ) from exc
+    except SwapConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "version_not_active",
+                "message": str(exc),
+                "active_version": service.registry.active_version(),
+            },
+        ) from exc
+
+
+@app.delete(
+    "/admin/devices/{device_id}/binding",
+    responses={404: {"description": "Device was not bound"}},
+    tags=["bindings"],
+    summary="Remove a device's binding",
+)
+def unbind_device(device_id: str) -> Dict[str, Any]:
+    """Unbind a device.  New requests from it then use the active version;
+    the old version's process exits once no bindings and no accepted work
+    remain."""
+    _validate_device_id(device_id)
+    removed = service.unbind_device(device_id)
+    if removed is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "not_bound", "message": f"device {device_id!r} is not bound"},
+        )
+    return {
+        "device_id": device_id,
+        "was_bound": True,
+        "released_version": removed["version"],
+        "note": (
+            "new requests from this device now use the active version; the "
+            "released version drains once no bindings and no accepted work remain"
+        ),
+    }
+
+
+@app.get(
+    "/admin/devices/{device_id}/binding",
+    response_model=BindingView,
+    responses={404: {"description": "Device was not bound"}},
+    tags=["bindings"],
+    summary="Show one device's binding",
+)
+def get_device_binding(device_id: str) -> BindingView:
+    _validate_device_id(device_id)
+    binding = service.registry.binding_for_device(device_id)
+    if binding is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "not_bound", "message": f"device {device_id!r} is not bound"},
+        )
+    return BindingView(**service._binding_view(binding))
+
+
+@app.get(
+    "/admin/bindings",
+    tags=["bindings"],
+    summary="List all device-to-version bindings",
+)
+def list_bindings() -> Dict[str, Any]:
+    views = service.binding_views()
+    return {"bindings": views, "count": len(views)}
 
 
 @app.post(

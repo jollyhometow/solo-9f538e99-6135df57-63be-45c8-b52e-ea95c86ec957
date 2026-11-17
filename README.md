@@ -3,15 +3,22 @@
 A FastAPI + NumPy inference service for an edge quality-control machine with a
 hard constraint: **the machine can host at most two model processes**. Models
 are replaced online — without dropping accepted inference and without ever
-running a third model process.
+running a third model process. Devices that have not been recalibrated for a
+new model can be **bound** to the version that was in service when they were
+last calibrated: they keep being served by that old version until explicitly
+released.
 
 ```
-POST /infer           classify a feature vector (with optional client timeout)
-POST /admin/models    upload weights/bias/labels and hot-swap the model in
-GET  /admin/versions  version registry
-GET  /admin/status    active version, in-flight counts, per-process state
-GET  /healthz         liveness
-GET  /docs            Swagger UI (interactive; shows every field)
+POST /infer                              classify a feature vector (optional device_id + client timeout)
+POST /admin/models                       upload weights/bias/labels and hot-swap the model in
+PUT    /admin/devices/{device_id}/binding   bind a device to the version currently in service
+DELETE /admin/devices/{device_id}/binding   unbind; new requests use the current version
+GET  /admin/devices/{device_id}/binding  show one device's binding
+GET  /admin/bindings                     list all device bindings
+GET  /admin/versions                     version registry
+GET  /admin/status                       active version, in-flight counts, slot hold reasons, bindings
+GET  /healthz                            liveness
+GET  /docs                               Swagger UI (interactive; shows every field)
 ```
 
 ## Running it
@@ -116,6 +123,33 @@ Two fixed slots, `slot-0` and `slot-1`, are the two-process budget.
   is released and, if it was active, the service reports 503 (no active model)
   rather than routing to a dead process.
 
+## Device bindings (uncalibrated devices keep the old classifier)
+
+When the line swaps to a new model, some devices may not have finished
+recalibration. Binding pins such a device to the version that is **in service
+at bind time** — binding to any other version is rejected with 409. From then
+on:
+
+* `POST /infer` with `device_id` is admitted against the **bound** version
+  (feature width included); without a binding the request uses the currently
+  active version. The pin, the version lookup and the in-flight increment
+  happen in one registry lock, so binding, admission and swap commits can
+  interleave without ever routing a request to the wrong version.
+* After a global swap the bound old version keeps its process and its slot:
+  the drain gate only opens when **no device is bound any more and every
+  accepted computation has actually finished**. Until then a third upload is
+  refused with 429 and the message names the bound devices holding the slot.
+* `DELETE /admin/devices/{device_id}/binding` (or a re-bind, which always
+  targets the current version) releases the device; new requests from it then
+  use the active version and the old process drains.
+* If a bound worker **dies unexpectedly**, the device gets an explicit
+  `503 bound_worker_unavailable` — it is never silently rerouted to the new
+  version. The binding survives (also across restarts, via
+  `bindings.json`), so the device keeps failing loudly until it is re-bound
+  or unbound.
+* `GET /admin/status` shows every binding, which devices hold each slot, and
+  the human-readable reasons a slot cannot be reused (`hold_reasons`).
+
 ## Demo scenarios
 
 1. **Normal swap.** Upload `examples/models/v1.json`, infer, upload `v2`,
@@ -129,8 +163,15 @@ Two fixed slots, `slot-0` and `slot-1`, are the two-process budget.
    becomes active and the slow version goes `draining`. A third upload returns
    429 while the slow computation still runs. After it finishes the slot is
    released and the upload succeeds.
+4. **Device binding.** `PUT /admin/devices/press-07/binding` (empty body binds
+   the version in service), upload a new version, then `POST /infer` with
+   `{"features": [...], "device_id": "press-07"}` — the answer still comes
+   from the old version, while device-less calls use the new one.
+   `/admin/status` shows the old slot held by `bound device(s): press-07`.
+   `DELETE /admin/devices/press-07/binding` releases it; the next request uses
+   the current version and the old process exits.
 
-`python examples/demo.py <base-url>` runs all three end to end.
+`python examples/demo.py <base-url>` runs all of them end to end.
 
 ## Observations from the smoke runs
 
@@ -145,15 +186,17 @@ Two fixed slots, `slot-0` and `slot-1`, are the two-process budget.
 
 ```
 app/
-  main.py             API, swap orchestration, drain loop, status
+  main.py             API, swap orchestration, drain loop, device bindings, status
   process_manager.py  shared registry/state machine + worker process handles
   worker.py           per-versionHTTP server (one process per version)
   worker_launcher.py  process entry point: load artifact, bind, serve, handshake
   models.py           artifact validation, NumPy scoring
 tests/
-  test_models.py          artifact validation + scoring
-  test_registry.py        state machine, claims, drain gate, crash reclaim
-  test_api_integration.py real API + real worker processes
+  test_models.py                 artifact validation + scoring
+  test_registry.py               state machine, claims, drain gate, crash reclaim
+  test_device_binding_registry.py  binding rules, bound admission, drain gate
+  test_api_integration.py        real API + real worker processes
+  test_device_binding_api.py     bindings against real API + worker processes
 examples/
   demo.py, models/*.json
 ```

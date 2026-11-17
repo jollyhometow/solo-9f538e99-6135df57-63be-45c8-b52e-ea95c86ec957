@@ -17,6 +17,10 @@ services:
       # BOOTSTRAP_VERSION: v1
       # BOOTSTRAP_MODEL: /data/models/v1.json
     volumes:
+      # Models, worker control dirs and device bindings (bindings.json) all
+      # live under /data, so bindings survive container restarts. Workers do
+      # not: after a restart a bound device gets an explicit 503 until it is
+      # re-bound, never a silent reroute.
       - qc-data:/data
     # Model processes are children of the API process; give them time to be
     # stopped gracefully before a hard kill.
